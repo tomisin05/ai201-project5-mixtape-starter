@@ -6,21 +6,25 @@
 
 **1. Explaining the `weekday()` return values (Bug 1)**
 
-After narrowing the streak bug to the condition `today.weekday() != 6` in `update_listening_streak()`, I asked: *"What does Python's `datetime.weekday()` return for each day of the week, and how does it differ from `isoweekday()`?"* The AI confirmed that `weekday()` returns 0 (Monday) through 6 (Sunday), while `isoweekday()` returns 1–7. This confirmed my reading that `weekday() == 6` is Sunday and that the condition was structurally impossible to satisfy on that day. I verified this independently by checking the test fixture, which uses `datetime(2024, 6, 16)` and includes the comment `# weekday() == 6` — matching exactly.
+After narrowing the streak bug to the condition `today.weekday() != 6` in `update_listening_streak()`, I asked: _"What does Python's `datetime.weekday()` return for each day of the week, and how does it differ from `isoweekday()`?"_ The AI confirmed that `weekday()` returns 0 (Monday) through 6 (Sunday), while `isoweekday()` returns 1–7. This confirmed my reading that `weekday() == 6` is Sunday and that the condition was structurally impossible to satisfy on that day. I verified this independently by checking the test fixture, which uses `datetime(2024, 6, 16)` and includes the comment `# weekday() == 6` — matching exactly.
 
 **2. Explaining the join duplication mechanism (Bug 3)**
 
-After finding the `outerjoin(song_tags)` without `.distinct()`, I asked: *"In SQLAlchemy, if I do `query(Song).outerjoin(song_tags)` and a song has 3 rows in `song_tags`, how many `Song` objects does `.all()` return?"* The AI explained that SQLAlchemy returns one object per result row, not per unique primary key, so 3 tag rows produce 3 `Song` objects. It also noted that SQLite sometimes deduplicates this at the query planner level, which explained why the test was passing locally despite the bug being real. I verified this by reading the SQLAlchemy docs on `.distinct()` and by checking that "Crown Heights Anthem" in `seed_data.py` has exactly 3 entries in `song_tags`.
+After finding the `outerjoin(song_tags)` without `.distinct()`, I asked: _"In SQLAlchemy, if I do `query(Song).outerjoin(song_tags)` and a song has 3 rows in `song_tags`, how many `Song` objects does `.all()` return?"_ The AI explained that SQLAlchemy returns one object per result row, not per unique primary key, so 3 tag rows produce 3 `Song` objects. It also noted that SQLite sometimes deduplicates this at the query planner level, which explained why the test was passing locally despite the bug being real. I verified this by reading the SQLAlchemy docs on `.distinct()` and by checking that "Crown Heights Anthem" in `seed_data.py` has exactly 3 entries in `song_tags`.
 
 **3. Where AI pointed me in the wrong direction (Bug 2)**
 
-For the feed bug, I initially asked *"What could cause `get_friends_listening_now` to return stale results?"* without providing the file. The AI suggested the issue might be in the deduplication logic (the `seen_friends` set) or in how friend IDs were being queried from the `friendships` table — both plausible-sounding but wrong. I then pasted the actual `feed_service.py` and asked it to explain what `RECENT_THRESHOLD` controls. It immediately identified the 24-hour value as the problem. The lesson I took from this: AI diagnosis without the actual code produces confident-sounding wrong answers. Providing the specific file got a precise answer in one follow-up. I had to do the initial narrowing myself before the AI became useful.
+For the feed bug, I initially asked _"What could cause `get_friends_listening_now` to return stale results?"_ without providing the file. The AI suggested the issue might be in the deduplication logic (the `seen_friends` set) or in how friend IDs were being queried from the `friendships` table — both plausible-sounding but wrong. I then pasted the actual `feed_service.py` and asked it to explain what `RECENT_THRESHOLD` controls. It immediately identified the 24-hour value as the problem. The lesson I took from this: AI diagnosis without the actual code produces confident-sounding wrong answers. Providing the specific file got a precise answer in one follow-up. I had to do the initial narrowing myself before the AI became useful.
 
 **4. Summarizing the codebase structure (Milestone 1)**
 
-I pasted each service file and asked *"What is this module responsible for? What are its main functions and what does each one do?"* for `streak_service.py`, `feed_service.py`, and `notification_service.py`. This helped me build the codebase map faster than reading every line cold. However, for `notification_service.py` the AI described `rate_song()` as "saves a rating and returns it" without flagging the missing notification — which is exactly Bug 4. I only caught that by reading `add_to_playlist()` directly above it and noticing the structural difference myself. The AI summarized what the code *does*, not what it *should* do.
+I pasted each service file and asked _"What is this module responsible for? What are its main functions and what does each one do?"_ for `streak_service.py`, `feed_service.py`, and `notification_service.py`. This helped me build the codebase map faster than reading every line cold. However, for `notification_service.py` the AI described `rate_song()` as "saves a rating and returns it" without flagging the missing notification — which is exactly Bug 4. I only caught that by reading `add_to_playlist()` directly above it and noticing the structural difference myself. The AI summarized what the code _does_, not what it _should_ do.
 
 ---
+
+## Gitlog Screenshot
+
+![](image.png)
 
 ## Milestone 1: Fork, Set Up, and Orient Yourself
 
