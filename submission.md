@@ -160,3 +160,74 @@ BUG CONFIRMED: no notification was created
 ```
 
 The `Rating` row was saved successfully (the function returned without error), but nova's notification count did not change. Comparing `rate_song()` to `add_to_playlist()` directly above it in the same file makes the omission clear — `add_to_playlist` has the `if song.shared_by != added_by_user_id` guard and `create_notification()` call that `rate_song()` is missing entirely.
+
+---
+
+## Milestone 3: Investigate, Fix, and Document Each Bug
+
+---
+
+### Issue 1 — My listening streak keeps resetting
+
+**How I reproduced it:** Ran `pytest tests/test_streaks.py::test_streak_increments_on_sunday`. The test calls `update_listening_streak()` with Saturday June 15 2024 (`weekday() == 5`), then Sunday June 16 2024 (`weekday() == 6`). Expected streak: 2. Actual streak: 1. The bug only manifests on Sundays — all other consecutive-day pairs pass.
+
+**How I found the root cause:** Started at the route `POST /songs/<song_id>/listen` in `routes/songs.py`, which calls `streak_service.record_listening_event()`. That function calls `update_listening_streak(user, now)`. I read `update_listening_streak()` top to bottom and found three branches: same day (no change), consecutive day (increment), and anything else (reset). The consecutive-day branch had an extra condition: `days_since_last == 1 and today.weekday() != 6`. I asked myself what `weekday() == 6` means — Python's `datetime.weekday()` returns 0 for Monday through 6 for Sunday. So `weekday() != 6` is `False` exactly on Sundays. That made the branch unreachable on Sundays, causing every Sunday listen to fall through to the reset branch. That was the moment I was confident — the condition was structurally impossible to satisfy on Sunday regardless of any other state.
+
+**Root cause:** `update_listening_streak()` in `streak_service.py` had the condition `elif days_since_last == 1 and today.weekday() != 6:` for the streak-increment branch. Python's `datetime.weekday()` returns `6` for Sunday, so `today.weekday() != 6` evaluates to `False` every Sunday. This made the increment branch unreachable on Sundays: even when a user listened on Saturday and then Sunday (a valid consecutive-day pair with `days_since_last == 1`), the compound condition failed and execution fell through to the `else` branch, which resets the streak to 1. The bug manifested only on Sundays because every other day of the week satisfies `weekday() != 6`.
+
+**Fix and side-effect check:** Removed `and today.weekday() != 6` from the condition, leaving `elif days_since_last == 1:`. This makes the increment branch fire for any consecutive day, including Sunday. I then checked the other three branches: the same-day guard (`days_since_last == 0`) is unaffected, the reset branch (`else`) still fires correctly when more than one day is skipped, and the new-user branch (`last_listened_at is None`) is untouched. Ran the full streak test suite — all 4 tests pass, including the pre-existing tests for same-day double-counting and skipped-day reset.
+
+---
+
+### Issue 2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it:** Seeded the DB and called `get_friends_listening_now()` for nova, printing each event's age in hours. Events at 10h and 18h ago appeared in the feed alongside events from 12 minutes ago. The `RECENT_THRESHOLD` constant printed as `1 day, 0:00:00`, confirming the window was 24 hours.
+
+**How I found the root cause:** Started at `GET /feed/<user_id>/listening-now` in `routes/feed.py`, which calls `feed_service.get_friends_listening_now()`. I opened `feed_service.py` and read the function. The cutoff is computed as `datetime.now(timezone.utc) - RECENT_THRESHOLD`, and `RECENT_THRESHOLD` is defined at the top of the file as `timedelta(hours=24)`. The filter `ListeningEvent.listened_at >= cutoff` then passes any event from the last 24 hours. The feature is called "listening now" — 24 hours is not "now", it's "today or yesterday". The constant value was the entire root cause; no further tracing was needed.
+
+**Root cause:** `RECENT_THRESHOLD = timedelta(hours=24)` in `feed_service.py` set the recency window to 24 hours. The `get_friends_listening_now()` function filters `ListeningEvent` rows to those where `listened_at >= now - RECENT_THRESHOLD`. With a 24-hour window, any event from the past day passes — including events from 10, 18, or 23 hours ago. The feature is meant to show who is actively listening right now, not who listened at any point yesterday.
+
+**Fix and side-effect check:** Changed `RECENT_THRESHOLD = timedelta(hours=24)` to `timedelta(minutes=30)`. A 30-minute window matches the "listening now" intent. I checked `get_activity_feed()` in the same file — it does not use `RECENT_THRESHOLD` at all (it has no recency filter by design, returning the most recent N events regardless of age), so the change has no effect on that function. I also verified the deduplication logic (`seen_friends` set) is unaffected — it operates on the already-filtered result set and works correctly regardless of threshold size.
+
+---
+
+### Issue 3 — The same song keeps showing up twice in search
+
+**How I reproduced it:** The test `test_search_no_duplicates_multi_tag_song` creates a song with 3 tags and searches for it. On SQLite the test passes because SQLite's query planner deduplicates the join rows. I confirmed the bug by reading the query directly: no `.distinct()` call is present, and the `outerjoin` on `song_tags` produces one row per tag per song.
+
+**How I found the root cause:** Started at `GET /songs/search` in `routes/songs.py`, which calls `search_service.search_songs(query)`. I opened `search_service.py` and read the query. It does `db.session.query(Song).outerjoin(song_tags, Song.id == song_tags.c.song_id)`. An outer join between `Song` and `song_tags` produces one result row per tag association. A song with 3 tags produces 3 rows in the join result. The query then calls `.all()` directly, returning all rows including duplicates. SQLAlchemy's `.all()` on a `query(Song)` with a join returns one `Song` object per row — so the same `Song` instance appears 3 times in the list. I confirmed this by counting: `song_tags` has 3 rows for "Crown Heights Anthem", so the query returns 3 copies.
+
+**Root cause:** `search_songs()` in `search_service.py` joins `Song` against the `song_tags` association table via `outerjoin()` to allow filtering by tag. This join multiplies rows: a song with N tag associations produces N rows in the result. Without a `.distinct()` call, `.all()` returns one `Song` object per row, so songs with multiple tags appear multiple times in the results. Songs with zero tags produce one row (the outer join preserves them with NULL tag columns), and songs with one tag produce exactly one row — which is why the bug only manifests for songs with 2 or more tags.
+
+**Fix and side-effect check:** Added `.distinct()` before `.all()` in the query chain. SQLAlchemy's `.distinct()` on a `query(Song)` deduplicates by the Song's primary key, so each song appears at most once regardless of how many tag rows it joins to. I checked that songs with zero tags still appear (the `outerjoin` preserves them, and `.distinct()` on a single row is a no-op). I also checked `get_song()` in the same file — it uses `db.session.get()` directly and is unaffected.
+
+---
+
+### Issue 4 — Got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it:** Seeded the DB, called `rate_song(simone.id, nova_song.id, 5)`, and counted nova's `Notification` rows before and after. Count stayed at 1 — the rating saved successfully but no notification was created.
+
+**How I found the root cause:** The issue report named `notification_service.py` directly. I opened it and read both `add_to_playlist()` and `rate_song()` side by side. `add_to_playlist()` ends with:
+
+```python
+if song.shared_by != added_by_user_id:
+    create_notification(user_id=song.shared_by, ...)
+```
+
+`rate_song()` ends with `db.session.commit()` and `return rating` — no notification call at all. The pattern was present in the function immediately above; it was simply never applied to `rate_song()`. No further tracing was needed once I saw the structural difference between the two functions.
+
+**Root cause:** `rate_song()` in `notification_service.py` saves the `Rating` row and commits, but never calls `create_notification()`. The function that handles the other notification-triggering action in the same file — `add_to_playlist()` — does call `create_notification()` with a guard that skips self-notification (`if song.shared_by != added_by_user_id`). That guard and notification call were simply never added to `rate_song()`. Because the omission is total (not conditional), the notification is never created regardless of who rates the song or what score they give.
+
+**Fix and side-effect check:** Added a `create_notification()` call after `db.session.commit()` in `rate_song()`, guarded by `if song.shared_by != user_id` to avoid notifying a user when they rate their own song. The notification type is `"song_rated"` and the body follows the same format as the playlist notification. I checked that the `Rating` upsert logic above the new code is unaffected — the commit still happens before the notification, so a notification failure cannot roll back the rating. I also checked `get_notifications()` and `mark_as_read()` in the same file — neither touches `rate_song()` and both are unaffected.
+
+---
+
+### Issue 5 — The last song in a playlist never shows up
+
+**How I reproduced it:** Ran `pytest tests/test_playlists.py`. `test_playlist_returns_all_songs` failed with `assert 4 == 5` and `test_playlist_returns_songs_in_order` failed with Track 5 missing from the titles list. The empty-playlist test passed because `[][:-1]` is `[]`.
+
+**How I found the root cause:** Started at `GET /playlists/<playlist_id>/songs` in `routes/playlists.py`, which calls `playlist_service.get_playlist_songs()`. I opened `playlist_service.py` and read the function. The query looked correct — it joins `Song` against `playlist_entries`, filters by `playlist_id`, and orders by `position` ASC. The return statement was `return [song.to_dict() for song in songs[:-1]]`. Python's `[:-1]` slice returns all elements except the last one. This is unconditional — it drops the last song from every playlist regardless of size. I was immediately confident this was the root cause because the slice has no plausible correct purpose: there is no off-by-one in the query, no sentinel value at the end of the list, and no reason to exclude the last entry.
+
+**Root cause:** `get_playlist_songs()` in `playlist_service.py` returned `[song.to_dict() for song in songs[:-1]]`. Python's `[:-1]` slice drops the last element of any non-empty list. The query correctly retrieves all songs ordered by position, but the slice silently discards the song at the highest position on every call. A playlist with 7 songs returns 6; a playlist with 1 song returns 0. The bug is unconditional — it affects every playlist with at least one song.
+
+**Fix and side-effect check:** Changed `songs[:-1]` to `songs`. The query and ordering logic are unchanged; only the slice was removed. I verified the empty-playlist case: an empty `songs` list returns `[]` with or without the slice, so `test_empty_playlist_returns_empty_list` still passes. I also checked `create_playlist()` and `get_user_playlists()` in the same file — neither calls `get_playlist_songs()` and both are unaffected.
